@@ -1,0 +1,92 @@
+name: Docker Build and Push
+
+on:
+  push:
+    branches: [ main ]             # main에 푸시 → 빌드 + 테스트 + 이미지 푸시 + 배포
+  pull_request:
+    branches: [ main ]             # PR 열림   → 빌드 + 테스트까지만
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      # ══════════ CI: 여기까지가 "검증" ══════════
+
+      # 1) 저장소 코드를 가상머신으로 내려받는다
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2) 자바 17 설치 (프로젝트가 17이므로 반드시 17)
+      #    cache: gradle → 라이브러리를 캐시해서 두 번째 실행부터 빨라진다
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: gradle
+
+      # 3) gradlew 실행 권한 부여
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      # 4) 빌드 + 테스트 — CI(지속적 통합)의 본체
+      #    테스트가 깨지면 여기서 멈추고 아래는 실행되지 않는다
+      - name: Build and test
+        run: ./gradlew build
+
+      # ══════════ CD: 여기부터가 "배포" ══════════
+      #    if 조건 덕분에 PR에서는 실행되지 않는다
+
+      # 5) Docker Hub 로그인
+      - name: Login to Docker Hub
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # 6) 이미지를 만들어 Docker Hub에 올린다
+      #    이미지 이름은 <계정명>/<이미지명> 형식이어야 푸시된다
+      - name: Build and push Docker image
+        if: github.event_name == 'push'
+        run: |
+          docker build -t ${{ secrets.DOCKER_USERNAME }}/counter-app:latest .
+          docker push ${{ secrets.DOCKER_USERNAME }}/counter-app:latest
+
+      # ─────── 여기부터 배포 (설명용) ───────
+
+      # 7) EC2에 접속해서 새 이미지로 갈아끼운다
+      #    깃허브 러너가 EC2에 SSH로 들어가서 명령을 대신 실행하는 것
+      - name: Deploy to EC2
+        if: github.event_name == 'push'
+        run: |
+          # 비밀키를 파일로 만든다 (Secrets에 넣어둔 .pem 내용)
+          echo "${{ secrets.SSH_PRIVATE_KEY }}" > key.pem
+
+          # SSH는 키 파일 권한이 600이 아니면 사용을 거부한다
+          chmod 600 key.pem
+
+          # -o StrictHostKeyChecking=no
+          #   "호스트 키를 엄격히 검사할까?" 옵션의 값이다. no = 검사 안 함
+          #   SSH는 처음 보는 서버에 접속할 때 지문을 확인시키고
+          #   "정말 접속할래?(yes/no)"를 사람에게 묻는다
+          #   러너는 매번 새 가상머신이라 늘 처음 접속이고, 답할 사람이 없다
+          #   그래서 이 질문을 아예 안 하도록 끄는 것
+          ssh -i key.pem -o StrictHostKeyChecking=no \
+              ubuntu@${{ secrets.EC2_HOST }} "
+                docker pull ${{ secrets.DOCKER_USERNAME }}/counter-app:latest
+                docker stop counter || true
+                docker rm counter || true
+                docker run -d --name counter -p 80:8080 \
+                  ${{ secrets.DOCKER_USERNAME }}/counter-app:latest
+              "
+
+          # 비밀키 파일은 반드시 지운다
+          rm -f key.pem
+          
+          
+          
+          
+          
+          
